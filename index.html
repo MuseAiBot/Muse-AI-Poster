@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse AI Poster</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#07090f;color:#eef2ff;font-family:Arial Black,Arial,sans-serif;background-image:radial-gradient(circle at 20% 0,#3b0a1e 0,transparent 45%),radial-gradient(circle at 90% 10%,#062a4a 0,transparent 50%),linear-gradient(160deg,#07090f,#0d1020 55%,#160a14)}
+header{padding:18px 22px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:3px solid #ff2d46}
+h1{font-size:clamp(38px,7vw,84px);line-height:.9;margin:0;text-transform:uppercase;letter-spacing:-2px}h1 span{color:#ff2d46}
+.demo{background:#ffb300;color:#111;padding:10px 14px;font-size:20px;height:fit-content;transform:rotate(-2deg)}
+main{display:grid;grid-template-columns:62% 38%;min-height:80vh}@media(max-width:800px){main{grid-template-columns:1fr}}
+.conveyor{padding:18px}.rail{padding:18px;border-left:2px solid #26325e;background:rgba(0,0,0,.35)}
+.card{background:rgba(13,17,34,.92);border:2px solid #00e5ff;border-left:14px solid #ff2d46;padding:16px;margin:0 0 14px;border-radius:10px}
+.card h2{font-size:clamp(24px,3.4vw,40px);margin:6px 0;line-height:1}.stamp{display:inline-block;border:3px solid #39ff8c;color:#39ff8c;padding:2px 8px;letter-spacing:2px}
+.stamp.draft{border-color:#ffb300;color:#ffb300}.meta{font-family:Arial,sans-serif;color:#b9c4e8}
+button{background:#ff2d46;color:white;border:0;padding:10px 14px;font-weight:900;cursor:pointer;margin:4px 4px 0 0}button.alt{background:#16204a;border:1px solid #00e5ff}
+input,textarea,select{width:100%;padding:12px;margin:6px 0;background:#0a0e1e;color:#fff;border:1px solid #3a4a8a;font-size:16px}
+.chip{display:inline-block;padding:6px 10px;margin:3px;border:2px solid #555;cursor:pointer;font-family:Arial,sans-serif}.chip.on{border-color:#39ff8c;color:#39ff8c}
+.slot{border:3px dashed #ffb300;padding:16px;margin:0 0 12px;font-size:24px}.slot.filled{border-style:solid;border-color:#00e5ff}
+table{width:100%;border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px}td,th{border-bottom:1px solid #26325e;padding:7px;text-align:left}
+.yes{color:#39ff8c;font-weight:900}.lim{color:#ffb300;font-weight:900}.small{font-family:Arial,sans-serif;color:#b9c4e8;font-size:14px}
+</style></head><body>
+<header><div><div class="small">LAYOUT 47: SPLIT CONVEYOR / NIGHT DISPATCH BOARD</div><h1>Muse AI <span>Poster</span></h1><div class="meta">Queue once. Post everywhere the API allows.</div></div><div class="demo">DEMO MODE<br><span style="font-size:13px">NO REAL POSTING / NO TOKENS</span></div></header>
+<main>
+<section class="conveyor"><h2 style="font-size:34px;margin:0 0 12px">NEXT OUT</h2><div id="queue"></div>
+<div class="card" style="border-left-color:#ffb300"><span class="stamp draft">COMPOSE IN CONVEYOR</span>
+<textarea id="text" rows="3" placeholder="Write the post. It lands in the conveyor, not a separate page."></textarea>
+<div id="chips"></div><label class="small">Schedule</label><input type="datetime-local" id="when">
+<button onclick="addDraft()">ADD TO QUEUE (DEMO)</button><button class="alt" onclick="resetDemo()">RESET DEMO</button></div>
+<h2>POSTED LOG (DEMO)</h2><div id="log"></div></section>
+<aside class="rail"><h2 style="font-size:30px;margin-top:0">TIME RAIL</h2><div id="slots"></div>
+<h2>API WALL</h2><table id="wall"></table>
+<p class="small">Survival: Space now, this HTML backup in hand, Cloudflare Worker permanent later on explicit go. VM reset kills running work, not space data. Cloudflare Free $0 under caps, Paid $5/month flat at poster volume. No worker deployed.</p>
+<p class="small">References: Buffer slots, Hootsuite gaps and processing, Later media first and feed preview.</p></aside>
+</main>
+<script>
+const PLATFORMS=[["Bluesky","CAN POST","yes","verified"],["Discord","CAN POST","yes","verified"],["Telegram","CAN POST","yes","verified"],["Threads","LIMITED","lim","unverified, Meta App Review"],["Instagram","LIMITED","lim","unverified, pro account only"],["Facebook","LIMITED","lim","unverified, Pages only"],["Fanvue","LIMITED","lim","unverified, OAuth PKCE"],["DeviantArt","LIMITED","lim","stash then publish, draft cap unverified"]];
+let selected=new Set(["Bluesky","Discord"]);
+let state=JSON.parse(localStorage.getItem("museAiPosterDemo")||"null")||{queue:[{id:1,text:"DEMO: Next post out, destinations loud, time loud.",platforms:["Bluesky","Discord"],when:"Today 9:00 PM",status:"QUEUED"},{id:2,text:"DEMO: Holding bay draft, visibly unslotted.",platforms:["Threads"],when:"Unslotted",status:"DRAFT"}],log:[{text:"DEMO: Posted log seed. Nothing real posted.",platforms:["Telegram"],when:"Demo"}]};
+function save(){localStorage.setItem("museAiPosterDemo",JSON.stringify(state));render()}
+function render(){
+ document.getElementById("chips").innerHTML=PLATFORMS.map(p=>`<span class="chip ${selected.has(p[0])?"on":""}" onclick="toggle('${p[0]}')">${p[0]}</span>`).join("");
+ document.getElementById("queue").innerHTML=state.queue.map((q,i)=>`<article class="card"><span class="stamp ${q.status==="DRAFT"?"draft":""}">${q.status}</span> <span class="meta">${q.when} / ${q.platforms.join(" + ")}</span><h2>${q.text.replace(/</g,"&lt;")}</h2><button class="alt" onclick="topItem(${q.id})">MOVE TO TOP</button><button class="alt" onclick="suspend(${q.id})">${q.status==="SUSPENDED"?"RESUME":"SUSPEND"}</button><button onclick="demoPost(${q.id})">DEMO POST</button><button class="alt" onclick="del(${q.id})">DELETE</button></article>`).join("")||"<p class=meta>Queue empty. Empty slot is the work.</p>";
+ document.getElementById("slots").innerHTML=state.queue.slice(0,3).map(q=>`<div class="slot filled">${q.when}<div class="small">${q.platforms.join(" + ")}</div></div>`).join("")+`<div class="slot">+ EMPTY SLOT<div class="small">Add a post. Gap first, always.</div></div>`;
+ document.getElementById("log").innerHTML=state.log.map(l=>`<div class="card" style="border-left-color:#39ff8c"><span class="stamp">LIVE DEMO</span><h2 style="font-size:22px">${l.text.replace(/</g,"&lt;")}</h2><div class="meta">${l.when} / ${l.platforms.join(" + ")}</div></div>`).join("");
+ document.getElementById("wall").innerHTML="<tr><th>Platform</th><th>API</th><th>Note</th></tr>"+PLATFORMS.map(p=>`<tr><td>${p[0]}</td><td class="${p[2]}">${p[1]}</td><td>${p[3]}</td></tr>`).join("");
+}
+function toggle(n){selected.has(n)?selected.delete(n):selected.add(n);render()}
+function addDraft(){const t=document.getElementById("text").value.trim();if(!t||!selected.size){alert("Write text and pick destinations. Destinations stay loud.");return}const w=document.getElementById("when").value;state.queue.push({id:Date.now(),text:"DEMO: "+t,platforms:[...selected],when:w?new Date(w).toLocaleString():"Unslotted",status:w?"QUEUED":"DRAFT"});document.getElementById("text").value="";save()}
+function topItem(id){const i=state.queue.findIndex(q=>q.id===id);state.queue.unshift(state.queue.splice(i,1)[0]);save()}
+function suspend(id){const q=state.queue.find(q=>q.id===id);q.status=q.status==="SUSPENDED"?"QUEUED":"SUSPENDED";save()}
+function del(id){state.queue=state.queue.filter(q=>q.id!==id);save()}
+function demoPost(id){const i=state.queue.findIndex(q=>q.id===id);const q=state.queue.splice(i,1)[0];state.log.unshift({text:q.text,platforms:q.platforms,when:"Demo "+new Date().toLocaleString()});save()}
+function resetDemo(){localStorage.removeItem("museAiPosterDemo");location.reload()}
+render();
+</script></body></html>
