@@ -31,6 +31,15 @@ CREATE TABLE IF NOT EXISTS posted_log(
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+def _parse_ts(v):
+    if not v:
+        return None
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
 def idempotency_key(item_id, platform, account, text):
     h = hashlib.sha256()
     h.update(f"{item_id}|{platform}|{account}|{hashlib.sha256(text.encode()).hexdigest()}".encode())
@@ -46,6 +55,9 @@ class Engine:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(items)")]
+        if "channel_id" not in cols:
+            self.conn.execute("ALTER TABLE items ADD COLUMN channel_id TEXT")
         self.conn.commit()
 
     def close(self):
@@ -58,30 +70,44 @@ class Engine:
         self.conn.commit()
 
     def add_item(self, text, platforms, scheduled_at=None, media=None,
-                 order_ref=None, ordered_by=None, ordered_at=None):
-        if not text or not platforms:
+                 order_ref=None, ordered_by=None, ordered_at=None, channel_id=None):
+        if order_ref or ordered_by or ordered_at:
+            raise ValueError("order must be recorded via record_order(), not add_item()")
+        if not text or not str(text).strip() or not platforms:
             raise ValueError("text and at least one platform required")
-        cur = self.conn.execute(
-            "INSERT INTO items(text,media_json,scheduled_at,order_ref,ordered_by,ordered_at,created_at)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (text, json.dumps(media or []), scheduled_at, order_ref, ordered_by, ordered_at, now()))
-        item_id = cur.lastrowid
-        for platform in platforms:
-            adapter = self.adapters.get(platform)
-            account = getattr(adapter, "account", "") if adapter else ""
-            key = idempotency_key(item_id, platform, account, text)
-            self.conn.execute(
-                "INSERT INTO targets(item_id,platform,account,idempotency_key,state,updated_at)"
-                " VALUES(?,?,?,?, 'queued', ?)", (item_id, platform, account, key, now()))
-        self.conn.commit()
+        platforms = list(dict.fromkeys(platforms))  # dedupe, keep order
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO items(text,media_json,scheduled_at,order_ref,ordered_by,ordered_at,created_at,channel_id)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (text, json.dumps(media or []), scheduled_at, None, None, None, now(), channel_id))
+            item_id = cur.lastrowid
+            for platform in platforms:
+                adapter = self.adapters.get(platform)
+                account = getattr(adapter, "account", "") if adapter else ""
+                key = idempotency_key(item_id, platform, account, text)
+                self.conn.execute(
+                    "INSERT INTO targets(item_id,platform,account,idempotency_key,state,updated_at)"
+                    " VALUES(?,?,?,?, 'queued', ?)", (item_id, platform, account, key, now()))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return item_id
 
     def record_order(self, item_id, order_ref, ordered_by):
         """Record the per-post order. Required before any execute."""
+        order_ref = str(order_ref or "").strip()
+        ordered_by = str(ordered_by or "").strip()
         if not order_ref or not ordered_by:
-            raise ValueError("order_ref and ordered_by required")
-        self.conn.execute("UPDATE items SET order_ref=?,ordered_by=?,ordered_at=? WHERE id=?",
+            raise ValueError("order_ref and ordered_by required, non-blank")
+        if ordered_by.lower() not in ("git-fed", "gitfed"):
+            raise ValueError("ordered_by must be Git-FED")
+        cur = self.conn.execute("UPDATE items SET order_ref=?,ordered_by=?,ordered_at=? WHERE id=?",
                           (order_ref, ordered_by, now(), item_id))
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise KeyError(f"item {item_id} not found")
         self.conn.commit()
 
     def get_item(self, item_id):
@@ -95,12 +121,16 @@ class Engine:
         return item
 
     def due_items(self, at=None):
-        at = at or now()
+        at_dt = _parse_ts(at) or datetime.now(timezone.utc)
         rows = self.conn.execute(
-            "SELECT DISTINCT i.id FROM items i JOIN targets t ON t.item_id=i.id"
-            " WHERE t.state IN ('queued','dry_run_ok')"
-            " AND (i.scheduled_at IS NULL OR i.scheduled_at<=?) ORDER BY i.id", (at,))
-        return [r[0] for r in rows]
+            "SELECT DISTINCT i.id, i.scheduled_at FROM items i JOIN targets t ON t.item_id=i.id"
+            " WHERE t.state IN ('queued','dry_run_ok') ORDER BY i.id")
+        out = []
+        for item_id, sched in rows:
+            sched_dt = _parse_ts(sched)
+            if sched is None or (sched_dt is not None and sched_dt <= at_dt):
+                out.append(item_id)
+        return out
 
     def _set_state(self, target_id, state, remote_id=None, error=None):
         assert state in STATES, state
@@ -114,10 +144,10 @@ class Engine:
         item = self.get_item(item_id)
         out = {}
         for t in item["targets"]:
-            if t["state"] in ("posted", "sending"):
+            if t["state"] in ("posted", "sending", "failed"):
                 self._attempt(t["id"], item_id, t["platform"], "dry_run", "blocked",
                               f"state={t['state']}, refusing")
-                out[t["platform"]] = {"blocked": f"already {t['state']}"}
+                out[t["platform"]] = {"blocked": f"already {t['state']}, explicit retry required" if t["state"]=="failed" else f"already {t['state']}"}
                 continue
             adapter = self.adapters.get(t["platform"])
             if adapter is None:
@@ -139,23 +169,32 @@ class Engine:
         return out
 
     def execute(self, item_id, execute_flag=False):
-        """Real send. Blocked unless execute_flag AND recorded order.
-        Each target sends at most once: posted/sending refuse, failed
-        refuses until retry_failed() is called explicitly."""
+        """Real send. Blocked unless execute_flag is True AND recorded order.
+        Terminal states are checked first and never overwritten by a gate
+        miss: posted/sending/failed refuse, failed needs retry_failed()."""
         item = self.get_item(item_id)
         results = {}
-        gate_ok = bool(execute_flag and item.get("order_ref")
-                       and item.get("ordered_by") and item.get("ordered_at"))
+        order_ok = bool(str(item.get("order_ref") or "").strip()
+                        and str(item.get("ordered_by") or "").strip().lower() in ("git-fed", "gitfed")
+                        and item.get("ordered_at"))
+        gate_ok = bool(execute_flag is True and order_ok)
+        sched_dt = _parse_ts(item.get("scheduled_at"))
+        not_due = sched_dt is not None and sched_dt > datetime.now(timezone.utc)
         for t in item["targets"]:
+            if t["state"] in ("posted", "sending", "failed"):
+                reason = f"state={t['state']}, no silent resend"
+                self._attempt(t["id"], item_id, t["platform"], "execute", "blocked", reason)
+                results[t["platform"]] = {"blocked": reason}
+                continue
             if not gate_ok:
-                reason = ("execute flag missing" if not execute_flag
+                reason = ("execute flag missing" if execute_flag is not True
                           else "no recorded per-post order (order_ref/ordered_by/ordered_at)")
                 self._set_state(t["id"], "blocked", error=reason)
                 self._attempt(t["id"], item_id, t["platform"], "execute", "blocked", reason)
                 results[t["platform"]] = {"blocked": reason}
                 continue
-            if t["state"] in ("posted", "sending", "failed"):
-                reason = f"state={t['state']}, no silent resend"
+            if not_due:
+                reason = f"scheduled_at {item['scheduled_at']} not due yet"
                 self._attempt(t["id"], item_id, t["platform"], "execute", "blocked", reason)
                 results[t["platform"]] = {"blocked": reason}
                 continue
@@ -165,11 +204,20 @@ class Engine:
                 self._attempt(t["id"], item_id, t["platform"], "execute", "blocked", "no adapter")
                 results[t["platform"]] = {"blocked": "no adapter registered"}
                 continue
+            capability = getattr(adapter, "capability", "can_post")
+            if capability != "can_post":
+                reason = f"capability={capability}, send disabled"
+                self._set_state(t["id"], "blocked", error=reason)
+                self._attempt(t["id"], item_id, t["platform"], "execute", "blocked", reason)
+                results[t["platform"]] = {"blocked": reason}
+                continue
             self._set_state(t["id"], "sending")
             self._attempt(t["id"], item_id, t["platform"], "execute", "sending",
                           f"order_ref={item['order_ref']}")
             try:
                 remote_id = adapter.send(item)
+                if remote_id is None or str(remote_id).strip() == "":
+                    raise RuntimeError("send returned no remote_id, treating as failed")
             except Exception as e:
                 self._set_state(t["id"], "failed", error=f"{type(e).__name__}: {e}")
                 self._attempt(t["id"], item_id, t["platform"], "execute", "failed", str(e))
@@ -210,7 +258,7 @@ def main(argv=None):
     ap.add_argument("--db", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "poster.db"))
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add"); a.add_argument("text"); a.add_argument("--platforms", required=True)
-    a.add_argument("--at", default=None)
+    a.add_argument("--at", default=None); a.add_argument("--channel-id", default=None)
     d = sub.add_parser("dry-run"); d.add_argument("item_id", type=int)
     o = sub.add_parser("record-order"); o.add_argument("item_id", type=int)
     o.add_argument("--order-ref", required=True); o.add_argument("--ordered-by", required=True)
@@ -223,7 +271,7 @@ def main(argv=None):
     try:
         if args.cmd == "add":
             print(eng.add_item(args.text, [p.strip() for p in args.platforms.split(",") if p.strip()],
-                               scheduled_at=args.at))
+                               scheduled_at=args.at, channel_id=args.channel_id))
         elif args.cmd == "dry-run":
             print(json.dumps(eng.dry_run(args.item_id), indent=2, default=str))
         elif args.cmd == "record-order":

@@ -1,6 +1,6 @@
 # Muse AI Poster: Access Status
 
-Last checked: 2026-12-14 07:05 EST. Read-only identity checks only. Nothing was posted.
+Last checked: 2026-12-14 07:05 EST, can_post 16 rechecked live 07:28 to 07:29 EST, 16/16 HTTP 200, 0 changed. See WORKS-PROOF.md. Read-only identity checks only. Nothing was posted.
 Labels and HTTP evidence only, no secret values. One 403 is not proof of a dead token.
 
 Counts: {"blocked": 2, "can_post": 16, "dead": 3, "limited": 7, "unverified": 1} of 29 accesses.

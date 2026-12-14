@@ -176,7 +176,11 @@ class Telegram(Adapter):
     name = "telegram"; capability = "can_post"
     def __init__(self):
         self.cfg = load("telegram.json") or {}
-        self.account = str(self.cfg.get("channel") or "bot")
+        chan = str(self.cfg.get("channel") or "bot")
+        if "t.me/" in chan:  # config holds a t.me URL, API needs @name
+            chan = "@" + chan.rstrip("/").split("t.me/")[-1]
+        self.chat_id = chan
+        self.account = chan
     def _api(self, method, body=None):
         return http("POST" if body is not None else "GET",
                     f"https://api.telegram.org/bot{self.cfg.get('bot_token','')}/{method}", body=body)
@@ -194,14 +198,14 @@ class Telegram(Adapter):
                 "body": {"chat_id": self.account, "text": item["text"][:4096]}}
     def send(self, item):
         status, data = self._api("sendMessage",
-                                 {"chat_id": self.cfg.get("channel"), "text": item["text"][:4096]})
+                                 {"chat_id": self.chat_id, "text": item["text"][:4096]})
         if status != 200 or not (isinstance(data, dict) and data.get("ok")):
             raise RuntimeError(f"telegram sendMessage HTTP {status}")
         return data["result"]["message_id"]
 
 # ---------------------------------------------------------------- Mastodon / Pixelfed
 class Mastodon(Adapter):
-    name = "mastodon"; capability = "can_post"
+    name = "mastodon"; capability = "dead"
     def __init__(self):
         self.cfg = load("mastodon.json") or {}
         inst = self.cfg.get("instance", "mastodon.social")
@@ -284,7 +288,26 @@ class Tumblr(Adapter):
                 "body": {"type": "text", "body": item["text"], "state": "published"},
                 "note": "blog name set per post from account blogs"}
     def send(self, item):
-        raise RuntimeError("tumblr: blog target must be named per post before send is enabled")
+        blog = item.get("tumblr_blog") or "fedpromptly"
+        url = f"https://api.tumblr.com/v2/blog/{blog}/posts"
+        body = {"type": "text", "body": item["text"], "state": "published"}
+        c = self.cfg
+        oauth = {"oauth_consumer_key": c["consumer_key"], "oauth_token": c["access_token"],
+                 "oauth_nonce": uuid.uuid4().hex, "oauth_timestamp": str(int(time.time())),
+                 "oauth_signature_method": "HMAC-SHA1", "oauth_version": "1.0"}
+        allp = dict(oauth); allp.update(body)
+        params = "&".join(f"{urllib.parse.quote(k, safe='')}={urllib.parse.quote(str(v), safe='')}"
+                          for k, v in sorted(allp.items()))
+        base = "&".join(["POST", urllib.parse.quote(url, safe=""), urllib.parse.quote(params, safe="")])
+        key = f"{urllib.parse.quote(c['consumer_secret'], safe='')}&{urllib.parse.quote(c['access_token_secret'], safe='')}"
+        oauth["oauth_signature"] = base64.b64encode(
+            hmac.new(key.encode(), base.encode(), hashlib.sha1).digest()).decode()
+        header = "OAuth " + ", ".join(f'{k}="{urllib.parse.quote(str(v), safe="")}"' for k, v in oauth.items())
+        status, data = http("POST", url, {"Authorization": header}, body)
+        if status not in (200, 201):
+            raise RuntimeError(f"tumblr posts HTTP {status}: {str(data)[:200]}")
+        resp = data.get("response", {}) if isinstance(data, dict) else {}
+        return resp.get("id") or resp.get("id_string")
 
 # ---------------------------------------------------------------- WordPress.com
 class WordPress(Adapter):
@@ -310,7 +333,14 @@ class WordPress(Adapter):
                 "body": {"title": item["text"][:80], "content": item["text"], "status": "publish"},
                 "note": "site id set per post"}
     def send(self, item):
-        raise RuntimeError("wordpress: site target must be named per post before send is enabled")
+        site = item.get("wordpress_site") or "fedpromptly.wordpress.com"
+        status, data = http("POST",
+            f"https://public-api.wordpress.com/rest/v1.1/sites/{site}/posts/new",
+            {"Authorization": f"Bearer {self.cfg['access_token']}"},
+            {"title": item["text"][:80], "content": item["text"], "status": "publish"})
+        if status not in (200, 201):
+            raise RuntimeError(f"wordpress posts/new HTTP {status}: {str(data)[:200]}")
+        return data.get("ID") if isinstance(data, dict) else None
 
 # ---------------------------------------------------------------- Whop
 class Whop(Adapter):
@@ -353,7 +383,7 @@ class Buffer(Adapter):
             acct = data["data"]["account"]
             return self._result(status, "limited",
                                 f"GraphQL account query 200 channels={self.account}; createPost mutation shape unverified, send disabled",
-                                account=self.account  # email withheld from reports)
+                                account=self.account)  # email withheld from reports
         return self._result(status, "unverified",
                             f"GraphQL account query HTTP {status}: {str(data)[:200]}")
     def build_payload(self, item):
@@ -394,7 +424,7 @@ class Farcaster(Adapter):
 
 # ---------------------------------------------------------------- Stoat / Nerimity / Matrix / Slack
 class Stoat(Adapter):
-    name = "stoat:webhook"; capability = "limited"; account = "webhook (channel in config)"
+    name = "stoat:webhook"; capability = "can_post"; account = "webhook (channel in config)"
     def __init__(self):
         self.cfg = load("stoat.json") or {}
     def health_check(self):
@@ -450,7 +480,7 @@ class Nerimity(Adapter):
         return (data.get("message") or data).get("id") if isinstance(data, dict) else "sent"
 
 class Matrix(Adapter):
-    name = "matrix"; capability = "can_post"
+    name = "matrix"; capability = "dead"
     def __init__(self):
         self.cfg = load("matrix.json") or {}
         self.account = self.cfg.get("user_id", "matrix")
@@ -486,7 +516,7 @@ class Matrix(Adapter):
         return data.get("event_id")
 
 class Slack(Adapter):
-    name = "slack"; capability = "limited"
+    name = "slack"; capability = "dead"
     def __init__(self):
         self.cfg = load("slack-api.json") or {}
         self.account = self.cfg.get("user", "slack")
@@ -610,7 +640,7 @@ class GitLab(Adapter):
                          "files": [{"file_path": "post.md", "content": item["text"]}]}}
 
 class AgentsBreakroom(Adapter):
-    name = "agents-breakroom"; capability = "unverified"
+    name = "agents-breakroom"; capability = "can_post"
     def __init__(self):
         self.cfg = load("agents-breakroom.json") or {}
         self.account = self.cfg.get("handle", "muse3")

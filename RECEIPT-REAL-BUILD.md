@@ -51,3 +51,6 @@ Built: 2026-12-14 morning EST. No post sent anywhere. No Cloudflare deploy. No t
 2. Cloudflare deploy needs his explicit go. Cost call: $5 Paid budget stands, Free 10ms CPU is the binding risk.
 3. Send shapes unverified: Buffer createPost, Whop forum post, Fanvue via connector, DeviantArt refresh plus media, Pixelfed OAuth.
 4. Dead access needs his fix if wanted: Mastodon, Matrix, Slack bearer.
+
+## Works check 2026-12-14 07:26 EST
+- Identity recheck 16/16 can_post HTTP 200. Engine as shipped was broken: adapters.py SyntaxError plus gate duplicate resend hole. Fixed, tests 14/14, dry-run and mock execute pass, posted_log still 0, nothing posted. Full evidence WORKS-PROOF.md.
